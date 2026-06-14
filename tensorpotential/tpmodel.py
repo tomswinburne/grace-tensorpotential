@@ -702,14 +702,20 @@ class TPModel(tf.Module):
 
     @property
     def train_specs(self):
-        self._train_specs.update(self.instructions_specs)
+        # Instruction specs take precedence over the compute/train function
+        # specs (matching legacy behaviour): a custom function may declare a
+        # tensor without a full/correct dtype, and the authoritative spec lives
+        # on the instruction that actually consumes it.
         self._train_specs.update(self.train_function.specs.copy())
+        self._train_specs.update(self.instructions_specs)
         return self._train_specs
 
     @property
     def compute_specs(self):
-        self._compute_specs.update(self.instructions_specs)
+        # Instruction specs take precedence over the compute function specs
+        # (matching legacy behaviour); see ``train_specs`` above.
         self._compute_specs.update(self.compute_function.specs.copy())
+        self._compute_specs.update(self.instructions_specs)
         return self._compute_specs
 
     def build(self, float_dtype, jit_compile=True, input_dtype=None):
