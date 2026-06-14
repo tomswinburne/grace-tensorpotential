@@ -153,3 +153,16 @@ static
 /.idea/
 !/.idea/vcs.xml
 !/.idea/vcs.xml
+
+# --- POPS / descriptor generated artifacts ---
+model_descriptor*/
+features_*/
+features_*.npz
+*_posterior.npz
+pops_training_report.json
+
+# never commit model weights or the shipped UQ artifact (they ship with the model)
+pops_moe.npz
+
+# macOS
+.DS_Store
