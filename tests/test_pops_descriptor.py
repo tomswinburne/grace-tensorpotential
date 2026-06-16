@@ -42,30 +42,41 @@ def _linear_problem(n=300, p=6, noise=0.02, seed=0):
 # --------------------------------------------------------------------------- #
 def test_pops_regression_recovers_weights():
     F, y, true = _linear_problem()
-    center, axes, half = pops_regression(F, y)
+    center, axes, lo, hi = pops_regression(F, y)         # zero_center=False here
     assert center.shape == true.shape
     assert np.max(np.abs(center - true)) < 0.05
     assert axes.shape[0] == F.shape[1]
-    assert np.all(half >= 0)
+    assert np.all(hi >= lo)
+
+
+def test_pops_box_bounds_every_interpolator():
+    # the defining property: the hypercube is the min/max bounding box of the
+    # POPS interpolators, so every interpolator projects inside [lo, hi].
+    F, y, _ = _linear_problem()
+    center, axes, lo, hi = pops_regression(F, y)
+    _, _, delta = pops_interpolators(F, y, return_delta=True)   # (N, P)
+    proj = delta @ axes                                  # (N, R) offsets
+    assert np.all(proj >= lo[None, :] - 1e-9)
+    assert np.all(proj <= hi[None, :] + 1e-9)
 
 
 def test_pops_predict_bounds_and_std():
     F, y, _ = _linear_problem()
-    center, axes, half = pops_regression(F, y)
+    center, axes, lo, hi = pops_regression(F, y)
     Ft = F[:10]
-    mean, std, ymax, ymin = pops_predict(Ft, center, axes, half)
-    assert np.all(ymax >= mean) and np.all(mean >= ymin)
+    mean, std, ymax, ymin = pops_predict(Ft, center, axes, lo, hi)
+    assert np.all(ymax >= ymin)
     assert np.all(std >= 0)
-    # analytic std equals the uniform-box variance sqrt(sum (proj*half)^2 / 3)
+    # analytic std equals the uniform-box variance sqrt(sum (proj*(hi-lo))^2 / 12)
     proj = Ft @ axes
-    expected = np.sqrt(((proj * half) ** 2).sum(1) / 3.0)
+    expected = np.sqrt(((proj * (hi - lo)) ** 2).sum(1) / 12.0)
     assert np.allclose(std, expected)
 
 
 def test_pops_predict_single_returns_scalars():
     F, y, _ = _linear_problem()
-    center, axes, half = pops_regression(F, y)
-    mean, std, ymax, ymin = pops_predict(F[0], center, axes, half)
+    center, axes, lo, hi = pops_regression(F, y)
+    mean, std, ymax, ymin = pops_predict(F[0], center, axes, lo, hi)
     assert np.ndim(mean) == 0 and np.ndim(std) == 0
 
 
@@ -211,6 +222,44 @@ def test_popsmoe_fit_predict_and_bounds():
     assert all(np.ndim(v) == 0 for v in m0)
 
 
+def test_popsmoe_is_mean_zero_corrector():
+    # zero_center (default) -> every class shares center 0, so the nominal
+    # read-out is identically zero (GRACE gets no systematic shift).
+    X, y, na = _moe_problem()
+    moe = POPSMoE.fit(X, y, na, n_classes=4, seed=0)
+    assert all(np.allclose(cl["center"], 0.0) for cl in moe.clusters)
+
+
+def test_popsmoe_class_boxes_contained_in_global():
+    # invariant: classes share the global axes and partition the global
+    # interpolators, so every per-class box is contained in the single global
+    # (K=1) box -- adding classes can only shrink a hypercube, never grow it.
+    X, y, na = _moe_problem()
+    glo, ghi = POPSMoE.fit(X, y, na, n_classes=1, seed=0).class_bounds(0.0)[0]
+    for K in (2, 4, 8):
+        moe = POPSMoE.fit(X, y, na, n_classes=K, seed=0)
+        for lo, hi in moe.class_bounds(0.0):           # q=0 -> exact min/max box
+            assert np.all(lo >= glo - 1e-9)
+            assert np.all(hi <= ghi + 1e-9)
+            assert np.all((hi - lo) <= (ghi - glo) + 1e-9)
+
+
+def test_popsmoe_inference_bound_quantile_tightens():
+    # the box trim percentile is a runtime knob: trimming never widens a bound
+    # and is strictly tighter on average than the exact min/max (q=0).
+    X, y, na = _moe_problem()
+    moe = POPSMoE.fit(X, y, na, n_classes=5, seed=0)            # default q=0
+    _, _, hx, lx = moe.predict(X, na, return_std=True, return_bounds=True)
+    _, _, hq, lq = moe.predict(X, na, return_std=True, return_bounds=True,
+                               bound_quantile=0.05)
+    assert np.all((hq - lq) <= (hx - lx) + 1e-9)
+    assert np.mean(hq - lq) < np.mean(hx - lx)
+    # q=0 reproduces the exact min/max stored at grid point 0
+    _, _, h0, l0 = moe.predict(X, na, return_std=True, return_bounds=True,
+                               bound_quantile=0.0)
+    assert np.allclose(h0, hx) and np.allclose(l0, lx)
+
+
 def test_popsmoe_autoselect_classes():
     X, y, na = _moe_problem()
     moe = POPSMoE.fit(X, y, na, max_classes=6, seed=0)   # unsupervised K
@@ -234,10 +283,11 @@ def test_popsmoe_sample_matches_mixture_std():
     X, y, na = _moe_problem()
     moe = POPSMoE.fit(X, y, na, n_classes=5, seed=0)
     for T in (0.3, 1.0, 3.0):
-        _, std = moe.predict(X[:60], na[:60], temperature=T, return_std=True)
+        mean, std = moe.predict(X[:60], na[:60], temperature=T, return_std=True)
         S = moe.sample(X[:60], na[:60], n_samples=8000, temperature=T, seed=1)
-        mc = S.std(1)
-        # Monte-Carlo std tracks the closed-form law-of-total-variance std
+        # std is the RMS of the predictive ensemble about the reported (mean-zero)
+        # read-out, so compare the Monte-Carlo RMS about that same mean
+        mc = np.sqrt(((S - mean[:, None]) ** 2).mean(1))
         assert np.corrcoef(mc, std)[0, 1] > 0.99
         assert np.mean(np.abs(mc - std) / (std + 1e-9)) < 0.05
 

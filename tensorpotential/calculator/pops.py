@@ -5,11 +5,12 @@ using only NumPy and SciPy -- it does **not** depend on ``scikit-learn`` or the
 ``popsregression`` package, so a fitted posterior can be trained and applied
 anywhere the descriptors are available.
 
-The core is the optimal-spread **hypercube posterior**: the nominal
-loss-minimiser ``center`` plus an orthonormal correction subspace ``axes`` with
-per-axis half-widths ``half``. Prediction is a pure push-forward of that
-hypercube, which yields, in closed form, the posterior mean, standard deviation
-and the exact min/max bounds (the support function of the box).
+The core is the **bounding hypercube** of the POPS interpolators: the nominal
+loss-minimiser ``center`` plus an orthonormal correction subspace ``axes`` and
+per-axis bounds ``[lo, hi]`` (the exact min/max of the interpolator projections,
+asymmetric in general). Prediction is a pure push-forward of that hypercube,
+yielding in closed form the mean, standard deviation and exact min/max bounds
+(the support function of the box).
 
 POPS is always learned on the GRACE *correction* ``E_reference - E_grace``.
 """
@@ -21,7 +22,12 @@ from typing import Optional, Sequence
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 
+# Quantile at which the POPS leverage is floored when building interpolators, so
+# low-leverage outliers (h_i -> 0) cannot dominate the min/max bounding box.
+DEFAULT_LEVERAGE_FLOOR = 0.01
+
 __all__ = [
+    "pops_basis",
     "pops_regression",
     "pops_interpolators",
     "pops_predict",
@@ -32,30 +38,76 @@ __all__ = [
 ]
 
 
-def _pops_pointwise(F, y, alpha):
+def _pops_pointwise(F, y, alpha, zero_center=False, leverage_floor=0.0):
     """Core POPS quantities: center and the pointwise parameter corrections.
 
     Returns ``(center, delta, h, e)`` where ``delta`` is (P, N): column i is the
     pointwise correction ``delta_i = A F_i (e_i / h_i)`` that makes the linear
     model interpolate datapoint i (``A = (F^T F + alpha I)^{-1}``). The
     per-datapoint POPS interpolator is ``w_i = center + delta_i``.
+
+    If ``zero_center`` is True the nominal loss-minimiser is forced to the origin
+    (``center = 0``), so the residuals become ``e = y`` and the hypercube is built
+    symmetrically about zero. This is the right convention for a GRACE *correction*
+    posterior: GRACE itself is the nominal prediction, so POPS should add no mean
+    shift, only a symmetric uncertainty envelope around it.
+
+    ``leverage_floor`` (in [0, 1)) clamps the leverage ``h_i`` up to its
+    ``leverage_floor`` quantile before forming ``delta_i = A F_i e_i / h_i``. A
+    low-leverage point (``h_i -> 0``) is one the features barely constrain, and
+    its interpolator ``e_i / h_i`` diverges -- a single such outlier otherwise
+    dominates the min/max bounding box. Flooring the leverage tames those
+    interpolators at the source (the standard POPS treatment). A low-leverage
+    outlier is usually a sign of insufficient feature capacity for that point.
     """
     F = np.asarray(F, dtype=float)
     y = np.asarray(y, dtype=float)
     P = F.shape[1]
 
     c_and_lower = cho_factor(F.T @ F + alpha * np.eye(P))  # C = F^T F + alpha I
-    center = cho_solve(c_and_lower, F.T @ y)               # theta_L
+    if zero_center:
+        center = np.zeros(P)                               # box pinned to origin
+    else:
+        center = cho_solve(c_and_lower, F.T @ y)           # theta_L
 
     e = y - F @ center                                     # residuals e*(X_i)
     AF = cho_solve(c_and_lower, F.T)                       # (P, N): A F_i
     h = np.einsum("ij,ji->i", F, AF)                       # leverage h_i
+    if leverage_floor > 0:
+        pos = h[h > 0]
+        if pos.size:
+            h = np.maximum(h, np.quantile(pos, leverage_floor))  # tame h_i -> 0
     safe_h = np.where(h > 0, h, np.inf)                    # guard zero-leverage
     delta = AF * (e / safe_h)[None, :]                     # (P, N)
     return center, delta, h, e
 
 
-def pops_regression(F, y, alpha=1e-8, rank_tol=1e-10):
+def pops_basis(F, y, alpha=1e-8, rank_tol=1e-10, zero_center=False,
+               leverage_floor=0.0):
+    """Shared POPS basis: center, orthonormal axes, and interpolator projections.
+
+    Returns ``(center, axes, proj)`` where ``center`` is the loss-minimiser
+    ``Theta_L`` (zero if ``zero_center``), ``axes`` is the (P, R) orthonormal
+    correction subspace, and ``proj`` is (R, N): column i is the POPS interpolator
+    ``delta_i`` expressed in the axis frame -- i.e. the offset of interpolator
+    ``w_i = center + delta_i`` from ``center`` along each axis.
+
+    This is the producer-side primitive a mixture-of-experts fit needs: build the
+    axes once, then take the per-class min/max of ``proj`` so a finer partition
+    can only shrink each class hypercube (its members are a subset).
+    """
+    center, delta, h, e = _pops_pointwise(F, y, alpha, zero_center=zero_center,
+                                          leverage_floor=leverage_floor)
+    U, S, _ = np.linalg.svd(delta, full_matrices=False)    # delta : (P, N)
+    R = int(np.sum(S > rank_tol * S[0])) if S.size and S[0] > 0 else 0
+    R = max(R, 1)
+    axes = U[:, :R]                                        # (P, R) orthonormal
+    proj = axes.T @ delta                                  # (R, N) projections
+    return center, axes, proj
+
+
+def pops_regression(F, y, alpha=1e-8, rank_tol=1e-10, zero_center=False,
+                    leverage_floor=0.0):
     """POPS for a linear feature model ``y(X) = F(X) . Theta``.
 
     Parameters
@@ -69,30 +121,44 @@ def pops_regression(F, y, alpha=1e-8, rank_tol=1e-10):
     rank_tol : float
         Relative singular-value threshold for the effective dimensionality of
         the correction subspace.
+    zero_center : bool
+        Pin the loss-minimiser to the origin (``center = 0``) -- the natural
+        convention for a GRACE *correction* (GRACE is the nominal prediction, so
+        the corrector is mean-zero and POPS supplies the uncertainty envelope).
+    leverage_floor : float in [0, 1)
+        Clamp the leverage up to this quantile before forming the interpolators,
+        to stop low-leverage outliers from dominating the min/max box. See
+        :func:`_pops_pointwise`.
 
     Returns
     -------
     center : ndarray of shape (P,)
-        Nominal loss-minimiser (hypercube center), ``Theta_L``.
+        Loss-minimiser ``Theta_L`` (zero if ``zero_center``). Kept as the box
+        *nominal*; the box itself is asymmetric about it (see ``lo``/``hi``).
     axes : ndarray of shape (P, R)
         Orthonormal hypercube axes (POPS correction subspace).
-    half : ndarray of shape (R,)
-        Per-axis half-widths.
+    lo, hi : ndarray of shape (R,)
+        Per-axis bounds ``b_min_l = min_i delta_i.v_l`` and ``b_max_l =
+        max_i delta_i.v_l`` (offsets from ``center``).
+
+    Notes
+    -----
+    The hypercube is the **bounding box** of the POPS interpolators ``w_i =
+    Theta_L + delta_i``: along each axis ``v_l`` it spans the exact min..max of
+    the interpolator projections, so every interpolator lies inside it by
+    construction. The bounds are kept asymmetric (``lo``, ``hi`` rather than a
+    symmetric half-width) so a mean-zero corrector keeps ``center`` at the origin.
     """
-    N = np.asarray(F).shape[0]
-    center, delta, h, e = _pops_pointwise(F, y, alpha)
-
-    # collapse the correction ensemble to its hypercube
-    U, S, _ = np.linalg.svd(delta, full_matrices=False)    # delta : (P, N)
-    R = int(np.sum(S > rank_tol * S[0])) if S.size and S[0] > 0 else 0
-    R = max(R, 1)
-    axes = U[:, :R]                                        # (P, R) orthonormal
-    half = S[:R] / np.sqrt(N)                              # extent per axis
-
-    return center, axes, half
+    center, axes, proj = pops_basis(F, y, alpha=alpha, rank_tol=rank_tol,
+                                    zero_center=zero_center,
+                                    leverage_floor=leverage_floor)
+    lo = proj.min(axis=1)                                  # b_min_l (offset)
+    hi = proj.max(axis=1)                                  # b_max_l (offset)
+    return center, axes, lo, hi
 
 
-def pops_interpolators(F, y, alpha=1e-8, return_delta=False):
+def pops_interpolators(F, y, alpha=1e-8, return_delta=False, zero_center=False,
+                       leverage_floor=0.0):
     """Per-datapoint POPS interpolators ``w_i = Theta_L + delta_i``.
 
     Each ``w_i`` (row of the returned ``W``) is the parameter vector that makes
@@ -108,32 +174,34 @@ def pops_interpolators(F, y, alpha=1e-8, return_delta=False):
     delta : ndarray of shape (N, P), optional
         Returned when ``return_delta`` is True (the corrections alone).
     """
-    center, delta, h, e = _pops_pointwise(F, y, alpha)
+    center, delta, h, e = _pops_pointwise(F, y, alpha, zero_center=zero_center,
+                                          leverage_floor=leverage_floor)
     W = center[None, :] + delta.T
     if return_delta:
         return center, W, delta.T
     return center, W
 
 
-def pops_predict(F_test, center, axes, half, return_std=True, return_bounds=True):
+def pops_predict(F_test, center, axes, lo, hi, return_std=True, return_bounds=True):
     """Push the hypercube posterior forward onto test features.
 
     The push-forward ``F_test @ Theta`` of the axis-aligned box ``Theta =
-    center + axes @ c`` with ``c_i`` uniform on ``[-half_i, half_i]`` has, per
-    test row, mean ``F_test @ center`` and an exact deviation envelope given by
-    the box's support function. This returns those in closed form (no sampling):
+    center + axes @ c`` with ``c_l`` uniform on ``[lo_l, hi_l]`` has, per test
+    row, an exact envelope given by the box's support function. With ``proj =
+    F_test @ axes`` and per-axis endpoints ``a_l = proj_l lo_l``, ``b_l =
+    proj_l hi_l`` (so the lower/upper end of each axis' contribution is
+    ``min(a_l, b_l)`` / ``max(a_l, b_l)``):
 
-    * std  = sqrt( sum_i (proj_i * half_i)^2 / 3 )   (uniform-box variance)
-    * max  = mean + sum_i |proj_i| * half_i
-    * min  = mean - sum_i |proj_i| * half_i
-
-    where ``proj = F_test @ axes``.
+    * nominal = F_test @ center                       (the mean-zero corrector)
+    * max     = nominal + sum_l max(a_l, b_l)
+    * min     = nominal + sum_l min(a_l, b_l)
+    * std     = sqrt( sum_l (proj_l (hi_l - lo_l))^2 / 12 )   (uniform-box std)
 
     Parameters
     ----------
     F_test : ndarray of shape (P,) or (N_test, P)
         Test design matrix.
-    center, axes, half : see :func:`pops_regression`.
+    center, axes, lo, hi : see :func:`pops_regression`.
     return_std, return_bounds : bool
         Which quantities to return alongside the mean.
 
@@ -151,13 +219,14 @@ def pops_predict(F_test, center, axes, half, return_std=True, return_bounds=True
 
     if return_std or return_bounds:
         proj = F2 @ axes                                   # (N_test, R)
-        scaled = proj * half[None, :]
         if return_std:
-            out.append(np.sqrt((scaled ** 2).sum(axis=1) / 3.0))
+            scaled = proj * (hi - lo)[None, :]
+            out.append(np.sqrt((scaled ** 2).sum(axis=1) / 12.0))
         if return_bounds:
-            spread = np.abs(scaled).sum(axis=1)
-            out.append(mean + spread)                      # max
-            out.append(mean - spread)                      # min
+            a = proj * lo[None, :]
+            b = proj * hi[None, :]
+            out.append(mean + np.maximum(a, b).sum(axis=1))   # max
+            out.append(mean + np.minimum(a, b).sum(axis=1))   # min
 
     if single:
         out = [np.asarray(o)[0] for o in out]
@@ -216,11 +285,12 @@ class POPSPosterior:
     Parameters
     ----------
     center : ndarray of shape (n_features,)
-        Hypercube center (nominal weights).
+        Hypercube nominal weights (zero for a mean-zero corrector).
     axes : ndarray of shape (n_features, n_modes)
         Orthonormal correction subspace.
-    half : ndarray of shape (n_modes,)
-        Per-axis half-widths.
+    lo, hi : ndarray of shape (n_modes,)
+        Per-axis bounding-box offsets from ``center`` (``b_min``, ``b_max``); the
+        box is asymmetric in general.
     descriptor : str
         Which calculator descriptor the weights act on.
     augmented : bool
@@ -234,14 +304,16 @@ class POPSPosterior:
         self,
         center: np.ndarray,
         axes: np.ndarray,
-        half: np.ndarray,
+        lo: np.ndarray,
+        hi: np.ndarray,
         descriptor: str = "descriptor",
         augmented: bool = False,
         is_correction: bool = True,
     ):
         self.center = np.asarray(center, dtype=float).reshape(-1)
         self.axes = np.asarray(axes, dtype=float)
-        self.half = np.asarray(half, dtype=float).reshape(-1)
+        self.lo = np.asarray(lo, dtype=float).reshape(-1)
+        self.hi = np.asarray(hi, dtype=float).reshape(-1)
         self.descriptor = descriptor
         self.augmented = bool(augmented)
         self.is_correction = bool(is_correction)
@@ -252,7 +324,7 @@ class POPSPosterior:
 
     @property
     def n_modes(self) -> int:
-        return self.half.shape[0]
+        return self.lo.shape[0]
 
     # -- construction -------------------------------------------------------
     @classmethod
@@ -265,16 +337,29 @@ class POPSPosterior:
         fit_intercept: bool = False,
         descriptor: str = "descriptor",
         is_correction: bool = True,
+        zero_center: bool = True,
+        leverage_floor: float = DEFAULT_LEVERAGE_FLOOR,
     ) -> "POPSPosterior":
-        """Fit a POPS posterior on the correction target ``y``."""
+        """Fit a POPS posterior on the correction target ``y``.
+
+        ``zero_center`` (default True) pins the nominal weights to the origin --
+        the right convention for a GRACE correction, where the nominal prediction
+        is GRACE itself (mean-zero corrector) and POPS supplies the uncertainty
+        envelope (the asymmetric bounding box of the interpolators).
+        ``leverage_floor`` clamps the leverage tail so low-leverage outliers do
+        not blow up the box (see :func:`_pops_pointwise`).
+        """
         F = np.asarray(F, dtype=float)
         if fit_intercept:
             F = np.hstack([F, np.ones((F.shape[0], 1))])
-        center, axes, half = pops_regression(F, y, alpha=alpha, rank_tol=rank_tol)
+        center, axes, lo, hi = pops_regression(F, y, alpha=alpha, rank_tol=rank_tol,
+                                               zero_center=zero_center,
+                                               leverage_floor=leverage_floor)
         return cls(
             center=center,
             axes=axes,
-            half=half,
+            lo=lo,
+            hi=hi,
             descriptor=descriptor,
             augmented=fit_intercept,
             is_correction=is_correction,
@@ -293,7 +378,7 @@ class POPSPosterior:
         """Predict mean (+ optional std and/or max/min) for descriptor(s) ``X``."""
         X2, single = self._augment(X)
         res = pops_predict(
-            X2, self.center, self.axes, self.half,
+            X2, self.center, self.axes, self.lo, self.hi,
             return_std=return_std, return_bounds=return_bounds,
         )
         res = res if isinstance(res, tuple) else (res,)
@@ -307,7 +392,8 @@ class POPSPosterior:
             path,
             center=self.center,
             axes=self.axes,
-            half=self.half,
+            lo=self.lo,
+            hi=self.hi,
             descriptor=np.array(self.descriptor),
             augmented=np.array(self.augmented),
             is_correction=np.array(self.is_correction),
@@ -319,7 +405,8 @@ class POPSPosterior:
             return cls(
                 center=data["center"],
                 axes=data["axes"],
-                half=data["half"],
+                lo=data["lo"],
+                hi=data["hi"],
                 descriptor=str(data["descriptor"]),
                 augmented=bool(data["augmented"]),
                 is_correction=bool(data["is_correction"]),
@@ -459,7 +546,8 @@ class MoEPOPSPosterior:
         for i, p in enumerate(self.posteriors):
             payload[f"center_{i}"] = p.center
             payload[f"axes_{i}"] = p.axes
-            payload[f"half_{i}"] = p.half
+            payload[f"lo_{i}"] = p.lo
+            payload[f"hi_{i}"] = p.hi
             payload[f"descriptor_{i}"] = np.array(p.descriptor)
             payload[f"augmented_{i}"] = np.array(p.augmented)
             payload[f"is_correction_{i}"] = np.array(p.is_correction)
@@ -473,7 +561,8 @@ class MoEPOPSPosterior:
                 POPSPosterior(
                     center=data[f"center_{i}"],
                     axes=data[f"axes_{i}"],
-                    half=data[f"half_{i}"],
+                    lo=data[f"lo_{i}"],
+                    hi=data[f"hi_{i}"],
                     descriptor=str(data[f"descriptor_{i}"]),
                     augmented=bool(data[f"augmented_{i}"]),
                     is_correction=bool(data[f"is_correction_{i}"]),

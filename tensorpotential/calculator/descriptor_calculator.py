@@ -322,6 +322,7 @@ class GraceDescriptorCalculator(TPCalculator):
         posterior: Optional[Any] = None,
         pops_moe: Optional[Any] = None,
         temperature: float = 1.0,
+        bound_quantile: Optional[float] = None,
         apply_correction: bool = False,
         descriptor_keys: Sequence[str] = (DESCRIPTOR, DESCRIPTOR_LAYERS),
         **kwargs,
@@ -337,6 +338,7 @@ class GraceDescriptorCalculator(TPCalculator):
         self.descriptor_keys = list(descriptor_keys)
         self.apply_correction = apply_correction
         self.temperature = temperature
+        self.bound_quantile = bound_quantile
         self.posterior = None
         if posterior is not None:
             self.set_posterior(posterior)
@@ -378,6 +380,22 @@ class GraceDescriptorCalculator(TPCalculator):
     def temperature(self, value):
         self._temperature = float(value)
         # invalidate cached results so the POPS-MoE outputs refresh on next call
+        if getattr(self, "atoms", None) is not None:
+            self.reset()
+
+    @property
+    def bound_quantile(self):
+        """POPS-MoE box trim percentile (runtime sharpness knob).
+
+        ``None`` uses the model's stored default. ``0`` is the exact min/max
+        bounding box; a small value (e.g. ``0.001`` -> 0.1-99.9th percentile)
+        trims the extreme interpolators for tighter, near-calibrated intervals.
+        """
+        return self._bound_quantile
+
+    @bound_quantile.setter
+    def bound_quantile(self, value):
+        self._bound_quantile = None if value is None else float(value)
         if getattr(self, "atoms", None) is not None:
             self.reset()
 
@@ -498,7 +516,8 @@ class GraceDescriptorCalculator(TPCalculator):
             self.pops_moe.rho(d, natoms, self.temperature)[0].argmax()
         )
         mean, std, ymax, ymin = self.pops_moe.predict(
-            d, natoms, temperature=self.temperature, return_std=True, return_bounds=True
+            d, natoms, temperature=self.temperature, return_std=True,
+            return_bounds=True, bound_quantile=self.bound_quantile
         )
         self.results["pops_energy"] = float(mean)
         self.results["pops_energy_std"] = float(std)
@@ -510,12 +529,14 @@ class GraceDescriptorCalculator(TPCalculator):
             self.results["free_energy"] = self.results["energy"]
 
     def pops_samples(self, atoms=None, n_samples: int = 512, total_energy: bool = False,
-                     temperature: float = None, seed: int = 0) -> np.ndarray:
+                     temperature: float = None, seed: int = 0,
+                     bound_quantile: float = None) -> np.ndarray:
         """Full POPS sample of the energy correction (or total energy) for a structure.
 
         Requires an attached :class:`~tensorpotential.calculator.pops_moe.POPSMoE`.
-        Returns ``n_samples`` correction values (temperature defaults to the
-        calculator's); with ``total_energy=True`` the GRACE energy is added.
+        Returns ``n_samples`` correction values (``temperature`` and
+        ``bound_quantile`` default to the calculator's); with ``total_energy=True``
+        the GRACE energy is added.
         """
         if self.pops_moe is None:
             raise ValueError("No POPSMoE attached; pass pops_moe=... to the calculator.")
@@ -525,8 +546,9 @@ class GraceDescriptorCalculator(TPCalculator):
             self.calculate(atoms, properties=[self.pops_moe.descriptor])
         d, natoms = self._pops_moe_descriptor()
         T = self.temperature if temperature is None else temperature
+        q = self.bound_quantile if bound_quantile is None else bound_quantile
         samples = self.pops_moe.sample(d, natoms, n_samples=n_samples,
-                                       temperature=T, seed=seed)
+                                       temperature=T, seed=seed, bound_quantile=q)
         if total_energy:
             base = self.results.get("energy_grace", self.results["energy"])
             samples = base + samples
